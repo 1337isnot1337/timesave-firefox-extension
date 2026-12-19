@@ -50,6 +50,17 @@ const ACHIEVEMENT_THRESHOLDS = [
 
 const TIMELINE_POINT_CAP = 20000;
 let writeQueue = Promise.resolve();
+let currentData;
+let playback;
+let lastBadge;
+
+// Absolute replacements, never increments. A restarted event page can load
+// the last checkpoint and these fields exactly once, even mid-session.
+const PLAYBACK_FIELDS = [
+  'totalSavedSeconds', 'totalMediaSeconds', 'totalWallSeconds', 'lastUpdated',
+  'byWeekday', 'byHour', 'rateHistogram', 'achievements', 'bestDay'
+];
+const PLAYBACK_MAPS = ['bySite', 'bySource', 'sourceCatalog', 'byDay'];
 
 function makeLocalDayKey(timestamp = Date.now()) {
   const d = new Date(timestamp);
@@ -147,7 +158,8 @@ function deriveSourceIdentityFromData(origin, rawUrl, rawTitle) {
 }
 
 function normalizeSession(session = {}) {
-  const derived = deriveSourceIdentityFromData(session.origin || 'unknown', session.url || '', session.title || '');
+  const derived = session.sourceId && session.sourceLabel && session.sourceKind ? session :
+    deriveSourceIdentityFromData(session.origin || 'unknown', session.url || '', session.title || '');
   return {
     id: String(session.id || ''), origin: String(session.origin || 'unknown'), url: String(session.url || ''), title: String(session.title || ''),
     sourceId: String(session.sourceId || derived.sourceId), sourceLabel: String(session.sourceLabel || derived.sourceLabel), sourceKind: String(session.sourceKind || derived.sourceKind),
@@ -251,24 +263,75 @@ function migrateState(raw) {
 }
 
 async function getData() {
+  if (currentData) return currentData;
   const stored = await browser.storage.local.get();
-  const merged = { ...deepClone(DEFAULTS), ...stored };
-  return migrateState(merged);
+  const data = migrateState(stored);
+  playback = stored.playback;
+  if (playback) {
+    for (const key of PLAYBACK_FIELDS) data[key] = playback[key];
+    for (const key of PLAYBACK_MAPS) Object.assign(data[key], playback[key]);
+    trimDays(data);
+    data.speedTimeline = data.speedTimeline.slice(playback.start, playback.end).concat(playback.points);
+  }
+  currentData = data;
+  return data;
 }
 
-function cleanupData(data) {
+async function saveData(data, change) {
+  const points = data.speedTimeline;
+  // The last minute can change in place. Keep the untouched slice of the
+  // checkpoint by index, even as new points displace the oldest entries.
+  if (change && points.length && points[0].t >= Date.now() - data.settings.timelineRetentionDays * 86400000
+      && (points.length < 2 || points.at(-1).t >= points.at(-2).t)
+      && data.byDay[change.dayKey]) {
+    const { origin, sourceId, dayKey } = change;
+    if (!playback) {
+      playback = { start: 0, end: points.length - 1, byDay: {}, bySite: {}, bySource: {}, sourceCatalog: {} };
+    }
+    if (points.length > TIMELINE_POINT_CAP) {
+      playback.start += points.length - TIMELINE_POINT_CAP;
+      points.splice(0, points.length - TIMELINE_POINT_CAP);
+    }
+    const prefixLength = playback.end - playback.start;
+    playback.byDay[dayKey] = normalizeDayStats(data.byDay[dayKey]);
+    playback.bySite[origin] = data.bySite[origin];
+    playback.bySource[sourceId] = data.bySource[sourceId];
+    playback.sourceCatalog[sourceId] = data.sourceCatalog[sourceId];
+    if (prefixLength >= 0 && points.length - prefixLength <= 64 && Object.keys(playback.bySource).length <= 32) {
+      playback.points = points.slice(prefixLength);
+      for (const key of PLAYBACK_FIELDS) playback[key] = data[key];
+      try {
+        await browser.storage.local.set({ playback });
+        return;
+      } catch (_) {
+        // Near quota, try replacing the checkpoint without the extra copy.
+      }
+    }
+  }
+  // Session summaries, imports, settings and resets also come through here.
+  // Clear every pending detail atomically with the new checkpoint.
+  cleanupData(data);
+  await browser.storage.local.set({ ...data, playback: null });
+  playback = null;
+}
+
+function trimDays(data) {
   const keepDays = data.settings.keepDays;
-  const keys = Object.keys(data.byDay).sort();
+  const keys = Object.keys(data.byDay);
   if (keys.length > keepDays) {
-    const toRemove = keys.slice(0, keys.length - keepDays);
+    const toRemove = keys.sort().slice(0, keys.length - keepDays);
     for (const key of toRemove) delete data.byDay[key];
     recomputeBestDay(data);
   }
+}
+
+function cleanupData(data) {
+  trimDays(data);
   data.recentSessions = data.recentSessions.map(normalizeSession).sort((a, b) => b.endedAt - a.endedAt).slice(0, data.settings.sessionHistoryLimit);
   data.topSessions = sortTopSessions(data.topSessions).slice(0, 20);
   if (data.longestSession) data.longestSession = normalizeSession(data.longestSession);
   const minTimelineTs = Date.now() - (data.settings.timelineRetentionDays * 86400000);
-  data.speedTimeline = (data.speedTimeline || []).map(normalizeTimelinePoint).filter((point) => point.t >= minTimelineTs).sort((a, b) => a.t - b.t).slice(-TIMELINE_POINT_CAP);
+  data.speedTimeline = data.speedTimeline.filter((point) => point.t >= minTimelineTs).sort((a, b) => a.t - b.t).slice(-TIMELINE_POINT_CAP);
   if (data.settings.storePageDetails === false) {
     for (const site of Object.values(data.bySite)) { site.lastTitle = ''; site.lastUrl = ''; }
     for (const meta of Object.values(data.sourceCatalog)) { meta.lastTitle = ''; meta.lastUrl = ''; if (meta.kind !== 'host') meta.label = meta.origin || meta.label; }
@@ -317,23 +380,34 @@ async function updateBadge(data) {
     const avgRate = data.totalWallSeconds > 0 ? data.totalMediaSeconds / data.totalWallSeconds : 1;
     text = avgRate > 1.01 ? `${avgRate.toFixed(avgRate >= 10 ? 0 : 1)}x` : '';
   }
+  if (text === lastBadge) return;
   await actionApi.setBadgeText({ text });
-  if (text) {
+  if (text && !lastBadge) {
     await actionApi.setBadgeBackgroundColor({ color: '#1769aa' }).catch(() => {});
     if (typeof actionApi.setBadgeTextColor === 'function') await actionApi.setBadgeTextColor({ color: '#ffffff' }).catch(() => {});
   }
+  lastBadge = text;
+}
+
+// Reads share the write queue. An export requested during a write sees
+// its committed result, and a rejected write cannot poison later requests.
+function withData(task) {
+  const operation = writeQueue.then(async () => task(await getData()));
+  writeQueue = operation.then(() => {}, (error) => {
+    currentData = playback = null;
+    console.error('Speed Savings Tracker update failed', error);
+  });
+  return operation;
 }
 
 function enqueue(mutator) {
-  writeQueue = writeQueue.then(async () => {
-    const data = await getData();
-    await mutator(data);
-    data.lastUpdated = Date.now();
-    cleanupData(data);
-    await browser.storage.local.set(data);
-    await updateBadge(data);
-  }).catch((error) => { console.error('Speed Savings Tracker update failed', error); });
-  return writeQueue;
+  return withData(async (data) => {
+    const change = await mutator?.(data);
+    if (change === false) return;
+    if (mutator) data.lastUpdated = Date.now();
+    await saveData(data, change);
+    await updateBadge(data).catch(() => {});
+  });
 }
 
 function applyDeltaToAggregate(target, delta) {
@@ -347,6 +421,13 @@ function applyDeltaToAggregate(target, delta) {
 
 function noteSessionInTopSessions(data, session) {
   data.topSessions = sortTopSessions([session, ...(data.topSessions || [])]).slice(0, 20);
+}
+
+function useHostIdentity(item) {
+  item.url = item.title = '';
+  item.sourceId = `host:${item.origin.toLowerCase()}`;
+  item.sourceLabel = item.origin;
+  item.sourceKind = 'host';
 }
 
 function ensureSourceCatalogEntry(data, sourceInput) {
@@ -455,8 +536,8 @@ function mergeIncomingState(current, incomingRaw, mode = 'replace') {
   return merged;
 }
 
-browser.runtime.onInstalled.addListener(async () => { const data = await getData(); await browser.storage.local.set(data); await updateBadge(data); });
-browser.runtime.onStartup?.addListener(async () => { const data = await getData(); await browser.storage.local.set(data); await updateBadge(data); });
+browser.runtime.onInstalled.addListener(() => enqueue());
+browser.runtime.onStartup?.addListener(() => enqueue());
 
 browser.runtime.onMessage.addListener((message) => {
   if (!message || typeof message !== 'object') return undefined;
@@ -468,25 +549,30 @@ browser.runtime.onMessage.addListener((message) => {
         mediaSeconds: Math.max(0, Number(message.mediaSeconds || 0)), wallSeconds: Math.max(0, Number(message.wallSeconds || 0)), savedSeconds: Math.max(0, Number(message.savedSeconds || 0)),
         avgRate: Math.max(1, Number(message.avgRate || 1)), timestamp: Number(message.timestamp || Date.now())
       };
-      if (delta.mediaSeconds <= 0 || delta.savedSeconds <= 0 || delta.wallSeconds < 0 || delta.avgRate <= 1.001) return;
+      if (delta.mediaSeconds <= 0 || delta.savedSeconds <= 0 || delta.avgRate <= 1.001 ||
+          ![delta.mediaSeconds, delta.wallSeconds, delta.savedSeconds, delta.avgRate, delta.timestamp].every(Number.isFinite)) return false;
+      if (!data.settings.storePageDetails) useHostIdentity(delta);
       data.totalSavedSeconds += delta.savedSeconds; data.totalMediaSeconds += delta.mediaSeconds; data.totalWallSeconds += delta.wallSeconds;
       data.bySite[delta.origin] = applyDeltaToAggregate(normalizeSiteStats(data.bySite[delta.origin]), delta); data.bySite[delta.origin].lastSeen = delta.timestamp;
       if (data.settings.storePageDetails) { data.bySite[delta.origin].lastTitle = delta.title; data.bySite[delta.origin].lastUrl = delta.url; }
       const sourceId = ensureSourceCatalogEntry(data, delta);
       data.bySource[sourceId] = applyDeltaToAggregate(normalizeSourceStats(data.bySource[sourceId]), delta); data.bySource[sourceId].lastSeen = delta.timestamp;
       const dayKey = makeLocalDayKey(delta.timestamp);
+      const newDay = !data.byDay[dayKey];
       data.byDay[dayKey] = applyDeltaToAggregate(normalizeDayStats(data.byDay[dayKey]), delta);
       data.byWeekday[String(new Date(delta.timestamp).getDay())] = Number(data.byWeekday[String(new Date(delta.timestamp).getDay())] || 0) + delta.savedSeconds;
       data.byHour[String(new Date(delta.timestamp).getHours())] = Number(data.byHour[String(new Date(delta.timestamp).getHours())] || 0) + delta.savedSeconds;
       const bucket = getRateBucket(delta.avgRate); data.rateHistogram[bucket] = Number(data.rateHistogram[bucket] || 0) + delta.mediaSeconds;
       addTimelineSample(data, { ...delta, sourceId }); updateBestDay(data, dayKey); updateAchievements(data, delta.timestamp);
+      if (newDay) trimDays(data);
+      return { origin: delta.origin, sourceId, dayKey };
     });
   }
   if (message.type === 'SESSION_SUMMARY') {
     return enqueue(async (data) => {
       const session = normalizeSession(message.session || {});
       if (session.mediaSeconds <= 0 || session.savedSeconds <= 0) return;
-      if (!data.settings.storePageDetails) { session.url = ''; session.title = ''; }
+      if (!data.settings.storePageDetails) useHostIdentity(session);
       const sourceId = ensureSourceCatalogEntry(data, {
         origin: session.origin, title: session.title, url: session.url, sourceId: session.sourceId, sourceLabel: session.sourceLabel, sourceKind: session.sourceKind, endedAt: session.endedAt
       });
@@ -535,6 +621,13 @@ browser.runtime.onMessage.addListener((message) => {
   if (message.type === 'IMPORT_STATE') {
     return enqueue(async (data) => { const mode = message.mode === 'merge' ? 'merge' : 'replace'; const merged = mergeIncomingState(data, message.state, mode); Object.assign(data, merged); });
   }
-  if (message.type === 'GET_EXPORT_STATE') return getData();
+  if (message.type === 'GET_POPUP_STATE') {
+    return withData((data) => ({
+      settings: data.settings, byDay: data.byDay, bestDay: data.bestDay,
+      totalSessions: data.totalSessions, totalSavedSeconds: data.totalSavedSeconds,
+      totalMediaSeconds: data.totalMediaSeconds, totalWallSeconds: data.totalWallSeconds
+    }));
+  }
+  if (message.type === 'GET_EXPORT_STATE') return withData(migrateState);
   return undefined;
 });

@@ -6,6 +6,9 @@
   const TOLERANCE_SECONDS = 0.35;
   const MIN_SESSION_MEDIA_SECONDS = 5;
   const states = new WeakMap();
+  const active = new Set();
+  let timer = null;
+  let ready = false;
 
   const defaultSettings = {
     trackOnlyVisible: true,
@@ -32,7 +35,7 @@
 
   function hostIsExcluded(hostname) {
     const host = String(hostname || location.hostname || '').toLowerCase();
-    return parseExcludedHosts(settings.excludedHosts).some((entry) => host === entry || host.endsWith(`.${entry}`));
+    return settings.excludedHosts.some((entry) => host === entry || host.endsWith(`.${entry}`));
   }
 
   async function loadSettings() {
@@ -52,11 +55,18 @@
   browser.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local' || !changes.settings) return;
     const next = changes.settings.newValue || defaultSettings;
+    const old = settings;
     settings = {
       trackOnlyVisible: next.trackOnlyVisible !== false,
       excludedHosts: parseExcludedHosts(next.excludedHosts),
       storePageDetails: next.storePageDetails !== false
     };
+    if (ready && (old.trackOnlyVisible !== settings.trackOnlyVisible ||
+        old.storePageDetails !== settings.storePageDetails ||
+        old.excludedHosts.join(',') !== settings.excludedHosts.join(','))) {
+      for (const video of active) resetState(video, true);
+      refresh();
+    }
   });
 
   function pageDetails() {
@@ -88,7 +98,7 @@
 
   function shouldSkip(video) {
     return (
-      video.paused || video.ended || video.readyState < 2 || hostIsExcluded(location.hostname) ||
+      video.paused || video.ended || video.seeking || video.readyState < 2 || hostIsExcluded(location.hostname) ||
       (settings.trackOnlyVisible && document.visibilityState === 'hidden')
     );
   }
@@ -126,10 +136,8 @@
     return { sourceId: `host:${host}`, sourceLabel: title || host, sourceKind: 'host' };
   }
 
-  function ensureSession(state, video, rate) {
+  function ensureSession(state, details, source, rate) {
     if (!state.session) {
-      const details = pageDetails();
-      const source = deriveSourceIdentity(video, details);
       state.session = {
         id: makeId(), origin: location.hostname || 'unknown', url: details.url, title: details.title,
         sourceId: source.sourceId, sourceLabel: source.sourceLabel, sourceKind: source.sourceKind,
@@ -189,7 +197,7 @@
 
     const details = pageDetails();
     const source = deriveSourceIdentity(video, details);
-    const session = ensureSession(state, video, effectiveRate);
+    const session = ensureSession(state, details, source, effectiveRate);
     session.mediaSeconds += mediaDelta; session.wallSeconds += wallDelta; session.savedSeconds += savedSeconds;
     session.peakRate = Math.max(session.peakRate, effectiveRate); session.url = details.url; session.title = details.title || session.title;
     session.sourceId = source.sourceId; session.sourceLabel = source.sourceLabel; session.sourceKind = source.sourceKind;
@@ -201,15 +209,37 @@
     });
   }
 
-  function watchVideo(video) {
-    if (!(video instanceof HTMLVideoElement)) return;
-    if (video.dataset.speedSavingsTrackerAttached === 'true') return;
-    video.dataset.speedSavingsTrackerAttached = 'true';
-    resetState(video);
-    const reset = () => resetState(video, true);
-    ['play', 'pause', 'seeking', 'seeked', 'ratechange', 'loadedmetadata', 'ended', 'waiting', 'emptied'].forEach((eventName) => {
-      video.addEventListener(eventName, reset, { passive: true });
-    });
+  function updateTimer() {
+    if (active.size && timer === null) timer = setInterval(tick, SAMPLE_MS);
+    if (!active.size && timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function updateVideo(video) {
+    if (!video.isConnected || shouldSkip(video) || clampRate(video.playbackRate) <= TRACK_EPSILON) {
+      if (active.delete(video)) resetState(video, true);
+      return;
+    }
+    if (!active.has(video)) {
+      active.add(video);
+      sampleVideo(video); // Arm immediately, including the first second of playback.
+    }
+  }
+
+  function tick() {
+    for (const video of active) {
+      updateVideo(video);
+      if (active.has(video)) sampleVideo(video);
+    }
+    updateTimer();
+  }
+
+  function refresh() {
+    for (const video of active) updateVideo(video);
+    for (const video of document.getElementsByTagName('video')) updateVideo(video);
+    updateTimer();
   }
 
   function getLiveStatus() {
@@ -242,25 +272,31 @@
     return undefined;
   });
 
-  function scan() {
-    document.querySelectorAll('video').forEach(watchVideo);
-    document.querySelectorAll('video').forEach(sampleVideo);
-  }
-
-  const observer = new MutationObserver(() => {
-    document.querySelectorAll('video').forEach(watchVideo);
-  });
-
   loadSettings().finally(() => {
-    observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
-    scan();
-    setInterval(scan, SAMPLE_MS);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') document.querySelectorAll('video').forEach((video) => finalizeSession(video));
-      scan();
-    }, { passive: true });
+    ready = true;
+    // Media events do not generally bubble. Capture them once on the
+    // document, including videos inserted after the page was loaded.
+    const onMedia = (event) => {
+      const video = event.target;
+      if (!(video instanceof HTMLVideoElement)) return;
+      if (event.type === 'timeupdate' && active.has(video)) return;
+      if (['play', 'seeking', 'seeked', 'ratechange', 'loadedmetadata', 'waiting', 'emptied'].includes(event.type)) {
+        if (active.delete(video)) resetState(video, true);
+      }
+      updateVideo(video);
+      updateTimer();
+    };
+    for (const name of ['play', 'playing', 'pause', 'seeking', 'seeked', 'ratechange', 'loadedmetadata',
+                        'canplay', 'ended', 'waiting', 'emptied', 'timeupdate']) {
+      document.addEventListener(name, onMedia, { capture: true, passive: true });
+    }
+    document.addEventListener('visibilitychange', refresh, { passive: true });
     window.addEventListener('pagehide', () => {
-      document.querySelectorAll('video').forEach((video) => finalizeSession(video));
+      for (const video of active) resetState(video, true);
+      active.clear();
+      updateTimer();
     }, { passive: true });
+    window.addEventListener('pageshow', refresh, { passive: true });
+    refresh();
   });
 })();
